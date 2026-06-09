@@ -137,7 +137,7 @@ class AccelerometerThread : public concurrency::OSThread
         if (!isInitialised) {
             clean();
         }
-        LOG_DEBUG("AccelerometerThread::init %s", isInitialised ? "ok" : "failed");
+        LOG_DEBUG("AccelerometerThread::init %s [v8]", isInitialised ? "ok" : "failed");
     }
 
     // Copy constructor (not implemented / included to avoid cppcheck warnings)

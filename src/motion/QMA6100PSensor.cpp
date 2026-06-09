@@ -1,15 +1,7 @@
 #include "QMA6100PSensor.h"
+#include "../modules/DetectionSensorModule.h"
 
 #if !defined(ARCH_STM32WL) && !MESHTASTIC_EXCLUDE_I2C && defined(HAS_QMA6100P)
-
-// Flag when an interrupt has been detected
-volatile static bool QMA6100P_IRQ = false;
-
-// Interrupt service routine
-void QMA6100PSetInterrupt()
-{
-    QMA6100P_IRQ = true;
-}
 
 QMA6100PSensor::QMA6100PSensor(ScanI2C::FoundDevice foundDevice) : MotionSensor::MotionSensor(foundDevice) {}
 
@@ -26,13 +18,44 @@ bool QMA6100PSensor::init()
 
 #ifdef QMA_6100P_INT_PIN
 
+static int16_t QMA6100P_prev_x = 0, QMA6100P_prev_y = 0, QMA6100P_prev_z = 0;
+static int QMA6100P_warmup = 0;
+
 int32_t QMA6100PSensor::runOnce()
 {
-    // Wake on motion using hardware interrupts - this is the most efficient way to check for motion
-    if (QMA6100P_IRQ) {
-        QMA6100P_IRQ = false;
-        wakeScreen();
+    int16_t x, y, z;
+    if (!sensor->getRawXYZ(x, y, z))
+        return MOTION_SENSOR_CHECK_INTERVAL_MS;
+
+    // Skip first 10 readings (~500ms) to let the sensor settle after init
+    if (QMA6100P_warmup < 10) {
+        QMA6100P_warmup++;
+        QMA6100P_prev_x = x;
+        QMA6100P_prev_y = y;
+        QMA6100P_prev_z = z;
+        return MOTION_SENSOR_CHECK_INTERVAL_MS;
     }
+
+    int32_t delta = abs((int32_t)x - QMA6100P_prev_x) + abs((int32_t)y - QMA6100P_prev_y) + abs((int32_t)z - QMA6100P_prev_z);
+
+    static uint32_t lastStateLog = 0;
+    if (millis() - lastStateLog >= 2000) {
+        LOG_DEBUG("QMA6100P xyz=%d,%d,%d delta=%d [v8]", x, y, z, (int)delta);
+        lastStateLog = millis();
+    }
+
+    // At 32G range, 1g ≈ 256 counts. Threshold of 150 ≈ 0.6g delta per poll cycle.
+    if (delta > 150) {
+        LOG_DEBUG("QMA6100P motion detected delta=%d [v8]", (int)delta);
+        wakeScreen();
+        if (detectionSensorModule) {
+            detectionSensorModule->forceDetection();
+        }
+    }
+
+    QMA6100P_prev_x = x;
+    QMA6100P_prev_y = y;
+    QMA6100P_prev_z = z;
     return MOTION_SENSOR_CHECK_INTERVAL_MS;
 }
 
@@ -111,72 +134,23 @@ bool QMA6100PSingleton::init(ScanI2C::FoundDevice device)
     if (!calibrateOffsets()) {
         LOG_WARN("ERROR QMA6100P calibration failed");
     }
-#ifdef QMA_6100P_INT_PIN
-
-    // Active low & Open Drain
-    uint8_t tempVal;
-    if (!readRegisterRegion(SFE_QMA6100P_INTPINT_CONF, &tempVal, 1)) {
-        LOG_WARN("QMA6100P init failed to read interrupt pin config");
-        return false;
-    }
-
-    tempVal |= 0b00000010; // Active low & Open Drain
-
-    if (!writeRegisterByte(SFE_QMA6100P_INTPINT_CONF, tempVal)) {
-        LOG_WARN("QMA6100P init failed to write interrupt pin config");
-        return false;
-    }
-
-    // Latch until cleared, all reads clear the latch
-    if (!readRegisterRegion(SFE_QMA6100P_INT_CFG, &tempVal, 1)) {
-        LOG_WARN("QMA6100P init failed to read interrupt config");
-        return false;
-    }
-
-    tempVal |= 0b10000001; // Latch until cleared, INT_RD_CLR1
-
-    if (!writeRegisterByte(SFE_QMA6100P_INT_CFG, tempVal)) {
-        LOG_WARN("QMA6100P init failed to write interrupt config");
-        return false;
-    }
-    // Set up an interrupt pin with an internal pullup for active low
-    pinMode(QMA_6100P_INT_PIN, INPUT_PULLUP);
-
-    // Set up an interrupt service routine
-    attachInterrupt(QMA_6100P_INT_PIN, QMA6100PSetInterrupt, FALLING);
-
-#endif
     return true;
 }
 
 bool QMA6100PSingleton::setWakeOnMotion()
 {
-    // Enable 'Any Motion' interrupt
-    if (!writeRegisterByte(SFE_QMA6100P_INT_EN2, 0b00000111)) {
-        LOG_WARN("QMA6100P :setWakeOnMotion failed to write interrupt enable");
+    // Motion detection is done in software via runOnce() — no hardware interrupt needed
+    return true;
+}
+
+bool QMA6100PSingleton::getRawXYZ(int16_t &x, int16_t &y, int16_t &z)
+{
+    uint8_t buf[6];
+    if (!readRegisterRegion(SFE_QMA6100P_DX_L, buf, 6))
         return false;
-    }
-
-    // Set 'Significant Motion' interrupt map to INT1
-    uint8_t tempVal;
-
-    if (!readRegisterRegion(SFE_QMA6100P_INT_MAP1, &tempVal, 1)) {
-        LOG_WARN("QMA6100P setWakeOnMotion failed to read interrupt map");
-        return false;
-    }
-
-    sfe_qma6100p_int_map1_bitfield_t int_map1;
-    int_map1.all = tempVal;
-    int_map1.bits.int1_any_mot = 1; // any motion interrupt to INT1
-    tempVal = int_map1.all;
-
-    if (!writeRegisterByte(SFE_QMA6100P_INT_MAP1, tempVal)) {
-        LOG_WARN("QMA6100P setWakeOnMotion failed to write interrupt map");
-        return false;
-    }
-
-    // Clear any current interrupts
-    QMA6100P_IRQ = false;
+    x = (int16_t)(((uint16_t)buf[1] << 8) | buf[0]) >> 2;
+    y = (int16_t)(((uint16_t)buf[3] << 8) | buf[2]) >> 2;
+    z = (int16_t)(((uint16_t)buf[5] << 8) | buf[4]) >> 2;
     return true;
 }
 

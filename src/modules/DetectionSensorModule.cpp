@@ -116,6 +116,15 @@ int32_t DetectionSensorModule::runOnce()
     return GPIO_POLLING_INTERVAL;
 }
 
+void DetectionSensorModule::forceDetection()
+{
+    if (!Throttle::isWithinTimespanMs(lastSentToMesh,
+                                      Default::getConfiguredOrDefaultMs(moduleConfig.detection_sensor.minimum_broadcast_secs))) {
+        sendDetectionMessage();
+        wasDetected = true;
+    }
+}
+
 void DetectionSensorModule::sendDetectionMessage()
 {
     LOG_DEBUG("Detected event observed. Send message");

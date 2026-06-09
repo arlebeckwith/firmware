@@ -41,6 +41,9 @@ class QMA6100PSingleton : public QMA6100P
 
     // Enable Wake on Motion interrupts (sensor must be initialised first)
     bool setWakeOnMotion();
+
+    // Read raw 14-bit signed X/Y/Z acceleration values
+    bool getRawXYZ(int16_t &x, int16_t &y, int16_t &z);
 };
 
 class QMA6100PSensor : public MotionSensor

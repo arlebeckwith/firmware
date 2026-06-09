@@ -8,6 +8,9 @@ class DetectionSensorModule : public SinglePortModule, private concurrency::OSTh
     {
     }
 
+    // Called by hardware sensors that manage their own motion detection
+    void forceDetection();
+
   protected:
     virtual int32_t runOnce() override;
 
