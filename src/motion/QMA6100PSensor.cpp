@@ -18,44 +18,30 @@ bool QMA6100PSensor::init()
 
 #ifdef QMA_6100P_INT_PIN
 
-static int16_t QMA6100P_prev_x = 0, QMA6100P_prev_y = 0, QMA6100P_prev_z = 0;
-static int QMA6100P_warmup = 0;
+static bool QMA6100P_prev_high = true;
 
 int32_t QMA6100PSensor::runOnce()
 {
-    int16_t x, y, z;
-    if (!sensor->getRawXYZ(x, y, z))
-        return MOTION_SENSOR_CHECK_INTERVAL_MS;
-
-    // Skip first 10 readings (~500ms) to let the sensor settle after init
-    if (QMA6100P_warmup < 10) {
-        QMA6100P_warmup++;
-        QMA6100P_prev_x = x;
-        QMA6100P_prev_y = y;
-        QMA6100P_prev_z = z;
-        return MOTION_SENSOR_CHECK_INTERVAL_MS;
-    }
-
-    int32_t delta = abs((int32_t)x - QMA6100P_prev_x) + abs((int32_t)y - QMA6100P_prev_y) + abs((int32_t)z - QMA6100P_prev_z);
+    bool pinHigh = (digitalRead(QMA_6100P_INT_PIN) == HIGH);
 
     static uint32_t lastStateLog = 0;
     if (millis() - lastStateLog >= 2000) {
-        LOG_DEBUG("QMA6100P xyz=%d,%d,%d delta=%d [v8]", x, y, z, (int)delta);
+        uint8_t st0 = 0;
+        sensor->readRegisterRegion(SFE_QMA6100P_INT_ST0, &st0, 1);
+        LOG_DEBUG("QMA6100P pin=%d INT_ST0=0x%02x [v13]", pinHigh ? 1 : 0, st0);
         lastStateLog = millis();
     }
 
-    // At 32G range, 1g ≈ 256 counts. Threshold of 150 ≈ 0.6g delta per poll cycle.
-    if (delta > 150) {
-        LOG_DEBUG("QMA6100P motion detected delta=%d [v8]", (int)delta);
+    if (!pinHigh && QMA6100P_prev_high) {
+        uint8_t st0 = 0;
+        sensor->readRegisterRegion(SFE_QMA6100P_INT_ST0, &st0, 1); // clears latch
+        LOG_DEBUG("QMA6100P motion detected INT_ST0=0x%02x [v13]", st0);
         wakeScreen();
         if (detectionSensorModule) {
             detectionSensorModule->forceDetection();
         }
     }
-
-    QMA6100P_prev_x = x;
-    QMA6100P_prev_y = y;
-    QMA6100P_prev_z = z;
+    QMA6100P_prev_high = pinHigh;
     return MOTION_SENSOR_CHECK_INTERVAL_MS;
 }
 
@@ -134,12 +120,75 @@ bool QMA6100PSingleton::init(ScanI2C::FoundDevice device)
     if (!calibrateOffsets()) {
         LOG_WARN("ERROR QMA6100P calibration failed");
     }
+
+#ifdef QMA_6100P_INT_PIN
+    uint8_t tempVal;
+    if (!readRegisterRegion(SFE_QMA6100P_INTPINT_CONF, &tempVal, 1))
+        return false;
+    tempVal = (tempVal & ~0b00000011); // INT1_OD=0 (push-pull), INT1_LVL=0 (active low)
+    if (!writeRegisterByte(SFE_QMA6100P_INTPINT_CONF, tempVal))
+        return false;
+    pinMode(QMA_6100P_INT_PIN, INPUT);
+#endif
     return true;
 }
 
 bool QMA6100PSingleton::setWakeOnMotion()
 {
-    // Motion detection is done in software via runOnce() — no hardware interrupt needed
+    LOG_DEBUG("QMA6100P setWakeOnMotion [v13]");
+
+    // ANY_MOT_DUR = 1 sample (bits 1:0 = 0x00)
+    uint8_t conf0;
+    if (!readRegisterRegion(SFE_QMA6100P_MOT_CONF0, &conf0, 1))
+        return false;
+    conf0 = (conf0 & 0xFC) | 0x00;
+    if (!writeRegisterByte(SFE_QMA6100P_MOT_CONF0, conf0))
+        return false;
+
+    // ANY_MOT_TH at 0x2E: threshold = TH * 16 LSBs. 0x01 = 16 LSBs ≈ 62mg
+    if (!writeRegisterByte(SFE_QMA6100P_MOT_CONF2, 0x01))
+        return false;
+
+    // Enable ANY_MOT on all axes (INT_EN2 bit0=X, bit1=Y, bit2=Z per datasheet)
+    if (!writeRegisterByte(SFE_QMA6100P_INT_EN2, 0x07))
+        return false;
+
+    // INT_CFG: LATCH_INT is bit 0. Read-modify-write to preserve defaults (0x0C).
+    uint8_t intCfg;
+    if (!readRegisterRegion(SFE_QMA6100P_INT_CFG, &intCfg, 1))
+        return false;
+    intCfg |= 0x01;
+    if (!writeRegisterByte(SFE_QMA6100P_INT_CFG, intCfg))
+        return false;
+
+    // Map ANY_MOT to INT1 (INT_MAP1 bit 0 per datasheet)
+    uint8_t tempVal;
+    if (!readRegisterRegion(SFE_QMA6100P_INT_MAP1, &tempVal, 1))
+        return false;
+    tempVal |= 0x01;
+    if (!writeRegisterByte(SFE_QMA6100P_INT_MAP1, tempVal))
+        return false;
+
+    // Read back all config registers to verify writes took effect
+    uint8_t v;
+    readRegisterRegion(SFE_QMA6100P_INTPINT_CONF, &v, 1);
+    LOG_DEBUG("QMA6100P INTPIN_CONF=0x%02x (want 0x00: push-pull active-low)", v);
+    readRegisterRegion(SFE_QMA6100P_INT_EN2, &v, 1);
+    LOG_DEBUG("QMA6100P INT_EN2=0x%02x (want 0x07)", v);
+    readRegisterRegion(SFE_QMA6100P_INT_MAP1, &v, 1);
+    LOG_DEBUG("QMA6100P INT_MAP1=0x%02x (want bit0=1)", v);
+    readRegisterRegion(SFE_QMA6100P_INT_CFG, &v, 1);
+    LOG_DEBUG("QMA6100P INT_CFG=0x%02x (want bit0=1 LATCH_INT)", v);
+    readRegisterRegion(SFE_QMA6100P_MOT_CONF2, &v, 1);
+    LOG_DEBUG("QMA6100P MOT_CONF2=0x%02x (ANY_MOT_TH, want 0x01)", v);
+    readRegisterRegion(SFE_QMA6100P_INT_ST0, &v, 1);
+    LOG_DEBUG("QMA6100P INT_ST0=0x%02x pin=%d before delay", v, digitalRead(QMA_6100P_INT_PIN));
+
+    delay(100);
+
+    readRegisterRegion(SFE_QMA6100P_INT_ST0, &v, 1);
+    LOG_DEBUG("QMA6100P INT_ST0=0x%02x pin=%d after delay", v, digitalRead(QMA_6100P_INT_PIN));
+
     return true;
 }
 
